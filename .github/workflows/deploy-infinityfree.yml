@@ -39,6 +39,78 @@ jobs:
             "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" \
             > "$release_dir/version-despliegue.txt"
 
+      - name: Escanear la aplicación local con Nuclei
+        id: nuclei
+        shell: bash
+        env:
+          APP_ENV: production
+          APP_DEBUG: "false"
+          MAIL_ENABLED: "false"
+          METRICS_ENABLED: "false"
+        run: |
+          audit_dir="$RUNNER_TEMP/abrigando-audit"
+          release_dir="$RUNNER_TEMP/abrigando-release"
+          target="http://127.0.0.1:8788"
+          archive="nuclei_3.11.1_linux_amd64.zip"
+          mkdir -p "$audit_dir/templates" "$audit_dir/sessions"
+          cd "$audit_dir"
+          curl -fsSL --retry 2 --max-time 120 \
+            "https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/$archive" -o "$archive"
+          echo "ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6  $archive" | sha256sum -c -
+          unzip -q "$archive" nuclei
+
+          cat > templates/router-array.yaml <<'YAML'
+          id: abrigando-router-array-error
+          info:
+            name: Abrigando Corazones - entrada malformada en el enrutador
+            author: equipo-calidad
+            severity: low
+          http:
+            - method: GET
+              path:
+                - "{{BaseURL}}/contacto"
+                - "{{BaseURL}}/?url%5B%5D=contacto"
+              req-condition: true
+              matchers:
+                - type: dsl
+                  dsl:
+                    - "status_code_1 == 200 && status_code_2 == 500"
+          YAML
+
+          php -d display_errors=0 -d session.save_path="$audit_dir/sessions" \
+            -S 127.0.0.1:8788 -t "$release_dir" > php.log 2>&1 &
+          php_pid=$!
+          trap 'kill "$php_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..20}; do
+            control=$(curl -s --max-time 2 -o control.html -w '%{http_code}' "$target/contacto" || true)
+            [[ "$control" == 200 ]] && break
+            sleep 1
+          done
+          [[ "$control" == 200 ]] && grep -Fq '<title>Contacto | Abrigando Corazones</title>' control.html ||
+            { cat php.log; exit 1; }
+          ./nuclei -validate -t templates/router-array.yaml -duc
+          : > resultados-nuclei.jsonl
+          ./nuclei -u "$target" -t templates/router-array.yaml -duc -ni -nc -jsonl \
+            -omit-raw -omit-template -o resultados-nuclei.jsonl
+          matches=$(wc -l < resultados-nuclei.jsonl)
+          if (( matches > 0 )); then
+            grep -E 'TypeError: trim\(\).*array given.*app/core/Router\.php' php.log
+          fi
+          {
+            echo "### Escaneo Nuclei en la copia local"
+            printf -- '- Commit: %s\n' "$GITHUB_SHA"
+            echo "- Ruta de control /contacto: HTTP $control"
+            echo "- Coincidencias en la plantilla del enrutador: $matches"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar los resultados del escaneo
+        if: ${{ !cancelled() && steps.nuclei.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: resultados-nuclei
+          path: ${{ runner.temp }}/abrigando-audit/resultados-nuclei.jsonl
+          if-no-files-found: error
+
       - name: Instalar el cliente FTP
         if: ${{ inputs.deploy }}
         run: |
